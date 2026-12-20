@@ -1,6 +1,8 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import threading
+import subprocess
+import shutil
 import unicodedata
 import json
 import os
@@ -59,7 +61,7 @@ class MultiAccountNavigatorGUI:
 
         self.topmost_var = tk.BooleanVar(value=True)
         self.close_map_var = tk.BooleanVar(value=True)
-        self.use_joystick_var = tk.BooleanVar(value=False)  # Tùy chọn chạy bằng Joystick
+        self.use_joystick_var = tk.BooleanVar(value=False)
         self.root.attributes("-topmost", True)
 
         self.client = AdbClient(host="127.0.0.1", port=5037)
@@ -125,7 +127,6 @@ class MultiAccountNavigatorGUI:
         self.lbl_leader_pos = ttk.Label(frame_auto, text="Vị trí Dẫn đường: Đang chờ...", font=("Arial", 11, "bold"), foreground="#0052cc")
         self.lbl_leader_pos.pack(anchor="w", pady=(0, 4))
 
-        # Ô tích chọn chế độ Joystick cho map khóa Mini-map
         chk_joystick = ttk.Checkbutton(
             frame_auto,
             text="Dùng Joystick (Map khóa Mini-map — không mở bản đồ)",
@@ -192,7 +193,7 @@ class MultiAccountNavigatorGUI:
         chk_top.pack(side="left")
 
     # ==========================================
-    # QUẢN LÝ THIẾT BỊ & DỰNG HÀNG NÚT BẤM RIÊNG
+    # TỰ ĐỘNG KHỞI ĐỘNG ADB & QUẢN LÝ THIẾT BỊ
     # ==========================================
     def log(self, msg):
         timestamp = time.strftime("%H:%M:%S")
@@ -202,9 +203,31 @@ class MultiAccountNavigatorGUI:
         self.txt_log.config(state="disabled")
 
     def _init_ocr_and_scan(self):
-        self.root.after(0, lambda: self.log("Đang khởi tạo OCR & quét tên nhân vật..."))
+        self.root.after(0, lambda: self.log("Đang khởi tạo OCR & kết nối ADB..."))
         self.ocr_engine = RapidOCR()
         self.root.after(0, self.refresh_devices)
+
+    def _ensure_adb_running_and_connect(self):
+        """Tự tìm adb trên máy (macOS/Windows), bật server 5037 và connect sẵn các cổng"""
+        adb_cmd = shutil.which("adb")
+        if not adb_cmd:
+            possible_paths = [
+                "/Applications/BlueStacks.app/Contents/MacOS/hd-adb",
+                "/opt/homebrew/bin/adb",
+                "/usr/local/bin/adb",
+                r"C:\Program Files\Netease\MuMuPlayer\nx_main\adb.exe"
+            ]
+            adb_cmd = next((p for p in possible_paths if os.path.exists(p)), None)
+
+        if not adb_cmd:
+            return
+
+        try:
+            subprocess.run([adb_cmd, "start-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            for port in ["5555", "5565", "5575", "5585", "16384", "16416", "16448"]:
+                subprocess.run([adb_cmd, "connect", f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        except Exception:
+            pass
 
     def _normalize_text(self, text):
         text = unicodedata.normalize('NFD', text)
@@ -249,6 +272,7 @@ class MultiAccountNavigatorGUI:
         return None
 
     def refresh_devices(self):
+        self._ensure_adb_running_and_connect()
         try:
             raw_devices = self.client.devices()
             all_serials = [d.serial for d in raw_devices]
@@ -367,7 +391,6 @@ class MultiAccountNavigatorGUI:
     # XỬ LÝ ĐIỀU KHIỂN RIÊNG LẺ & THEO NHÓM
     # ==========================================
     def _dispatch_move_for_port(self, port, x, y):
-        """Tự động chọn phương thức di chuyển (Joystick hoặc Mini-map) theo tùy chọn giao diện"""
         if self.use_joystick_var.get():
             self._move_by_joystick(port, x, y)
         else:
@@ -462,7 +485,6 @@ class MultiAccountNavigatorGUI:
             self.root.after(0, lambda: self.log(f"[{name}] Đã bấm nút Auto đánh (702,559)"))
 
     def _move_by_joystick(self, port, target_x, target_y):
-        """Di chuyển bằng cách vuốt cần điều khiển ảo khi map khóa Mini-map"""
         lock = self.adb_locks.get(port)
         if not lock:
             return
@@ -486,7 +508,6 @@ class MultiAccountNavigatorGUI:
                 if dist <= 4:
                     return
 
-                # Tính góc hướng từ Acc B tới Acc A (trục Y màn hình hướng xuống nên dùng -dy)
                 angle = math.atan2(-dy, dx)
                 end_x = int(JOYSTICK_CENTER[0] + JOYSTICK_RADIUS * math.cos(angle))
                 end_y = int(JOYSTICK_CENTER[1] + JOYSTICK_RADIUS * math.sin(angle))
@@ -499,7 +520,6 @@ class MultiAccountNavigatorGUI:
                 self.root.after(0, lambda: self.log(f"[{name}] Lỗi Joystick: {e}"))
 
     def _execute_move(self, port, x, y):
-        """Di chuyển bằng cách mở Mini-map và nhập tọa độ"""
         lock = self.adb_locks.get(port)
         if not lock:
             return
@@ -625,7 +645,6 @@ class MultiAccountNavigatorGUI:
             is_joystick = self.use_joystick_var.get()
             dist = 999 if (last_x is None or last_y is None) else math.hypot(tx - last_x, ty - last_y)
 
-            # Nếu bật Joystick thì liên tục điều chỉnh hướng bám theo mỗi 1.8s; nếu dùng Mini-map thì đợi vượt ngưỡng
             if is_joystick or dist > MOVE_THRESHOLD:
                 leader_port = self._get_selected_leader_port()
                 targets = [p for p in self._get_checked_ports() if p != leader_port]
